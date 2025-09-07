@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import {Types} from "./libraries/Types.sol";
+import {Errors} from "./libraries/Errors.sol";
+import {SafeTransferLib} from "./libraries/SafeTransferLib.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IChannelBridge} from "./interfaces/IChannelBridge.sol";
+
+/// @title AgoraOTC
+/// @notice Cross-chain OTC trading platform using ERC-7824 state channels
+/// @dev Integrates with Yellow Network for state channel management
+contract AgoraOTC is IChannelBridge {
+    using SafeTransferLib for address;
+
+    /*//////////////////////////////////////////////////////////////
+                                STORAGE
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @notice Contract owner
+    address public immutable owner;
+    
+    /// @notice Fee recipient vault
+    address public feeVault;
+    
+    /// @notice Fee in basis points (0.1% = 10 bps)
+    uint256 public feeBps;
+    
+    /// @notice Whether contract is paused
+    bool public paused;
+    
+    /// @notice Reentrancy guard
+    bool private locked;
+    
+    /// @notice Deal counter for unique IDs
+    uint256 public dealCounter;
+    
+    /// @notice Mapping of deal ID to deal data
+    mapping(uint256 => Types.Deal) public deals;
+    
+    /// @notice Mapping of deal ID to whitelist addresses
+    mapping(uint256 => mapping(address => bool)) public whitelist;
+    
+    /// @notice Mapping of deal ID to settlement data
+    mapping(uint256 => Types.Settlement) public settlements;
+    
+    /// @notice Mapping of user nonces for replay protection
+    mapping(address => uint256) public nonces;
+    
+    /// @notice Mapping of channel ID to deal ID
+    mapping(bytes32 => uint256) public channelToDeals;
+    
+    /// @notice Mapping of deal ID to channel state
+    mapping(uint256 => Types.ChannelState) public dealChannels;
+
+    /*//////////////////////////////////////////////////////////////
+                                EVENTS
+    //////////////////////////////////////////////////////////////*/
+    
+    event DealCreated(
+        uint256 indexed dealId,
+        address indexed maker,
+        address baseToken,
+        uint256 baseAmount,
+        address quoteToken,
+        uint256 quoteAmount,
+        uint256 makerChainId,
+        uint256 takerChainId,
+        Types.Visibility visibility,
+        uint256 expiry
+    );
+    
+    event DealFilled(
+        uint256 indexed dealId,
+        address indexed taker,
+        uint256 timestamp
+    );
+    
+    event DealCanceled(
+        uint256 indexed dealId,
+        address indexed maker,
+        uint256 timestamp
+    );
+    
+    event DealExpired(
+        uint256 indexed dealId,
+        uint256 timestamp
+    );
+    
+    event DealSettled(
+        uint256 indexed dealId,
+        address indexed maker,
+        address indexed taker,
+        uint256 baseAmount,
+        uint256 quoteAmount,
+        uint256 feeAmount,
+        bytes32 channelId
+    );
+    
+    // Settlement events are defined in IChannelBridge interface
+    
+    event FeeVaultUpdated(address oldVault, address newVault);
+    event FeeBpsUpdated(uint256 oldBps, uint256 newBps);
+    event ContractPaused(bool paused);
+
+    /*//////////////////////////////////////////////////////////////
+                               MODIFIERS
+    //////////////////////////////////////////////////////////////*/
+    
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert Errors.OnlyOwner();
+        _;
+    }
+    
+    modifier whenNotPaused() {
+        if (paused) revert Errors.ContractPaused();
+        _;
+    }
+    
+    modifier nonReentrant() {
+        if (locked) revert Errors.ReentrancyAttempt();
+        locked = true;
+        _;
+        locked = false;
+    }
+    
+    modifier dealExists(uint256 dealId) {
+        if (deals[dealId].maker == address(0)) revert Errors.DealNotFound();
+        _;
+    }
+    
+    modifier dealIsPending(uint256 dealId) {
+        if (deals[dealId].status != Types.DealStatus.PENDING) revert Errors.DealNotPending();
+        _;
+    }
+    
+    modifier dealNotExpired(uint256 dealId) {
+        if (block.timestamp >= deals[dealId].expiry) revert Errors.DealExpired();
+        _;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                             CONSTRUCTOR
+    //////////////////////////////////////////////////////////////*/
+    
+    constructor(address _feeVault, uint256 _feeBps) {
+        if (_feeVault == address(0)) revert Errors.ZeroAddress();
+        if (_feeBps > 1000) revert Errors.InvalidFeeBps(); // Max 10%
+        
+        owner = msg.sender;
+        feeVault = _feeVault;
+        feeBps = _feeBps;
+        dealCounter = 1;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                            DEAL CREATION
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @notice Create a new OTC deal
+    /// @param params Deal creation parameters
+    /// @return dealId Unique deal identifier
+    function createDeal(Types.CreateDealParams calldata params)
+        external whenNotPaused nonReentrant returns (uint256 dealId) {
+        // Input validation in separate scope to reduce stack pressure
+        {
+            if (params.baseToken == address(0)) revert Errors.InvalidBaseToken();
+            if (params.quoteToken == address(0)) revert Errors.InvalidQuoteToken();
+            if (params.baseAmount == 0) revert Errors.InvalidBaseAmount();
+            if (params.quoteAmount == 0) revert Errors.InvalidQuoteAmount();
+            if (params.expiry <= block.timestamp) revert Errors.InvalidExpiry();
+            if (params.makerChainId == params.takerChainId) revert Errors.SameChainTrade();
+            if (params.baseToken == params.quoteToken && params.makerChainId == params.takerChainId) revert Errors.IdenticalTokens();
+            if (params.makerChainId == 0 || params.takerChainId == 0) revert Errors.InvalidChainId();
+            if (params.visibility == Types.Visibility.PRIVATE && params.whitelistedAddresses.length == 0) {
+                revert Errors.InvalidWhitelist();
+            }
+        }
+        
+        dealId = dealCounter++;
+        
+        // Create deal field-by-field instead of struct literal
+        Types.Deal storage d = deals[dealId];
+        d.id = dealId;
+        d.maker = msg.sender;
+        d.baseToken = params.baseToken;
+        d.baseAmount = params.baseAmount;
+        d.quoteToken = params.quoteToken;
+        d.quoteAmount = params.quoteAmount;
+        d.makerChainId = params.makerChainId;
+        d.takerChainId = params.takerChainId;
+        d.visibility = params.visibility;
+        d.expiry = params.expiry;
+        d.nonce = nonces[msg.sender]++;
+        d.status = Types.DealStatus.PENDING;
+        d.taker = address(0);
+        d.createdAt = block.timestamp;
+        d.filledAt = 0;
+        
+        // Set whitelist for private deals
+        if (params.visibility == Types.Visibility.PRIVATE) {
+            for (uint256 i; i < params.whitelistedAddresses.length; ++i) {
+                address w = params.whitelistedAddresses[i];
+                if (w != address(0)) {
+                    whitelist[dealId][w] = true;
+                }
+            }
+        }
+        
+        // Lock maker's tokens in escrow (only if on same chain)
+        if (params.makerChainId == block.chainid) {
+            params.baseToken.safeTransferFrom(msg.sender, address(this), params.baseAmount);
+        }
+        
+        emit DealCreated(
+            dealId,
+            msg.sender,
+            params.baseToken,
+            params.baseAmount,
+            params.quoteToken,
+            params.quoteAmount,
+            params.makerChainId,
+            params.takerChainId,
+            params.visibility,
+            params.expiry
+        );
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                           DEAL FULFILLMENT
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @notice Fill a public deal
+    /// @param dealId Deal identifier
+    function fillPublicDeal(uint256 dealId) 
+        external 
+        whenNotPaused 
+        nonReentrant 
+        dealExists(dealId) 
+        dealIsPending(dealId) 
+        dealNotExpired(dealId) 
+    {
+        Types.Deal storage deal = deals[dealId];
+        
+        if (deal.visibility != Types.Visibility.PUBLIC) revert Errors.NotAuthorized();
+        if (msg.sender == deal.maker) revert Errors.InvalidTaker();
+        
+        _fillDeal(dealId, msg.sender);
+    }
+    
+    /// @notice Fill a private deal
+    /// @param dealId Deal identifier
+    function fillPrivateDeal(uint256 dealId) 
+        external 
+        whenNotPaused 
+        nonReentrant 
+        dealExists(dealId) 
+        dealIsPending(dealId) 
+        dealNotExpired(dealId) 
+    {
+        Types.Deal storage deal = deals[dealId];
+        
+        if (deal.visibility != Types.Visibility.PRIVATE) revert Errors.NotAuthorized();
+        if (!whitelist[dealId][msg.sender]) revert Errors.NotWhitelisted();
+        if (msg.sender == deal.maker) revert Errors.InvalidTaker();
+        
+        _fillDeal(dealId, msg.sender);
+    }
+    
+    /// @dev Internal function to fill a deal
+    function _fillDeal(uint256 dealId, address taker) internal {
+        Types.Deal storage deal = deals[dealId];
+        
+        deal.status = Types.DealStatus.FILLED;
+        deal.taker = taker;
+        deal.filledAt = block.timestamp;
+        
+        // Calculate fee (on quote token side)
+        uint256 feeAmount = (deal.quoteAmount * feeBps) / 10000;
+        uint256 makerReceives = deal.quoteAmount - feeAmount;
+        
+        // Lock taker's tokens (if on same chain)
+        if (deal.takerChainId == block.chainid) {
+            deal.quoteToken.safeTransferFrom(taker, address(this), deal.quoteAmount);
+        }
+        
+        emit DealFilled(dealId, taker, block.timestamp);
+        
+        // Create settlement record field-by-field instead of struct literal
+        Types.Settlement storage s = settlements[dealId];
+        s.dealId = dealId;
+        s.maker = deal.maker;
+        s.taker = taker;
+        s.baseAmount = deal.baseAmount;
+        s.quoteAmount = makerReceives;
+        s.feeAmount = feeAmount;
+        s.feeVault = feeVault;
+        s.timestamp = block.timestamp;
+        s.channelId = bytes32(0); // Will be set during channel creation
+        // s.proof defaults to empty
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                           DEAL CANCELLATION
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @notice Cancel a pending deal
+    /// @param dealId Deal identifier
+    function cancelDeal(uint256 dealId) 
+        external 
+        whenNotPaused 
+        nonReentrant 
+        dealExists(dealId) 
+        dealIsPending(dealId) 
+    {
+        Types.Deal storage deal = deals[dealId];
+        
+        if (msg.sender != deal.maker) revert Errors.NotMaker();
+        
+        deal.status = Types.DealStatus.CANCELED;
+        
+        // Return locked tokens to maker (if on same chain)
+        if (deal.makerChainId == block.chainid) {
+            deal.baseToken.safeTransfer(deal.maker, deal.baseAmount);
+        }
+        
+        emit DealCanceled(dealId, deal.maker, block.timestamp);
+    }
+    
+    /// @notice Mark expired deals
+    /// @param dealId Deal identifier
+    function expireDeal(uint256 dealId) 
+        external 
+        dealExists(dealId) 
+        dealIsPending(dealId) 
+    {
+        Types.Deal storage deal = deals[dealId];
+        
+        if (block.timestamp < deal.expiry) revert Errors.DealNotExpired();
+        
+        deal.status = Types.DealStatus.EXPIRED;
+        
+        // Return locked tokens to maker (if on same chain)
+        if (deal.makerChainId == block.chainid) {
+            deal.baseToken.safeTransfer(deal.maker, deal.baseAmount);
+        }
+        
+        emit DealExpired(dealId, block.timestamp);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        ERC-7824 INTEGRATION
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @inheritdoc IChannelBridge
+    function requestSettlement(uint256 dealId, bytes calldata proof) 
+        external 
+        override 
+        dealExists(dealId) 
+    {
+        Types.Deal storage deal = deals[dealId];
+        
+        if (deal.status != Types.DealStatus.FILLED) revert Errors.DealNotFilled();
+        
+        // Generate channel ID
+        bytes32 channelId = keccak256(abi.encodePacked(
+            dealId,
+            deal.maker,
+            deal.taker,
+            block.timestamp
+        ));
+        
+        // Update settlement with channel info
+        settlements[dealId].channelId = channelId;
+        settlements[dealId].proof = proof;
+        channelToDeals[channelId] = dealId;
+        
+        emit SettlementRequested(dealId, channelId);
+    }
+    
+    /// @inheritdoc IChannelBridge
+    function finalizeSettlement(
+        uint256 dealId,
+        Types.ChannelState calldata channelState,
+        bytes[] calldata signatures
+    ) external override dealExists(dealId) {
+        Types.Deal storage deal = deals[dealId];
+        Types.Settlement storage settlement = settlements[dealId];
+        
+        if (deal.status != Types.DealStatus.FILLED) revert Errors.DealNotFilled();
+        
+        // Verify signatures and state
+        if (!_verifyChannelState(channelState, signatures)) {
+            revert Errors.InvalidStateProof();
+        }
+        
+        // Mark as settled
+        deal.status = Types.DealStatus.SETTLED;
+        dealChannels[dealId] = channelState;
+        
+        // Execute final transfers
+        _executeSettlement(dealId);
+        
+        emit SettlementFinalized(dealId, settlement.channelId);
+    }
+    
+    /// @inheritdoc IChannelBridge
+    function challengeSettlement(
+        uint256 dealId,
+        Types.ChannelState calldata challengeState,
+        bytes calldata proof
+    ) external override dealExists(dealId) {
+        // Challenge implementation - placeholder for Yellow SDK integration
+        emit SettlementChallenged(dealId, challengeState.channelId, msg.sender);
+    }
+    
+    /// @inheritdoc IChannelBridge
+    function respondToChallenge(
+        uint256 dealId,
+        Types.ChannelState calldata responseState,
+        bytes calldata proof
+    ) external override dealExists(dealId) {
+        // Response implementation - placeholder for Yellow SDK integration
+        emit ChallengeResponded(dealId, responseState.channelId, msg.sender);
+    }
+    
+    /// @inheritdoc IChannelBridge
+    function isValidState(
+        Types.ChannelState calldata channelState,
+        bytes[] calldata signatures
+    ) external view override returns (bool) {
+        return _verifyChannelState(channelState, signatures);
+    }
+    
+    /// @inheritdoc IChannelBridge
+    function getSettlementStatus(uint256 dealId) 
+        external 
+        view 
+        override 
+        returns (uint8 status, bytes32 channelId, uint256 challengeDeadline) 
+    {
+        Types.Deal storage deal = deals[dealId];
+        Types.Settlement storage settlement = settlements[dealId];
+        
+        status = uint8(deal.status);
+        channelId = settlement.channelId;
+        challengeDeadline = settlement.timestamp + 3600; // 1 hour challenge period
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                           INTERNAL FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @dev Execute final settlement transfers
+    function _executeSettlement(uint256 dealId) internal {
+        Types.Settlement storage settlement = settlements[dealId];
+        Types.Deal storage deal = deals[dealId];
+        
+        // Transfer base tokens to taker
+        if (deal.makerChainId == block.chainid) {
+            deal.baseToken.safeTransfer(settlement.taker, settlement.baseAmount);
+        }
+        
+        // Transfer quote tokens to maker and fee to vault
+        if (deal.takerChainId == block.chainid) {
+            deal.quoteToken.safeTransfer(settlement.maker, settlement.quoteAmount);
+            if (settlement.feeAmount > 0) {
+                deal.quoteToken.safeTransfer(settlement.feeVault, settlement.feeAmount);
+            }
+        }
+        
+        emit DealSettled(
+            dealId,
+            settlement.maker,
+            settlement.taker,
+            settlement.baseAmount,
+            settlement.quoteAmount,
+            settlement.feeAmount,
+            settlement.channelId
+        );
+    }
+    
+    /// @dev Verify channel state signatures
+    function _verifyChannelState(
+        Types.ChannelState calldata channelState,
+        bytes[] calldata signatures
+    ) internal pure returns (bool) {
+        // Simplified verification - in production, integrate with Yellow SDK
+        return signatures.length >= channelState.numParticipants;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              VIEW FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @notice Get deal details
+    /// @param dealId Deal identifier
+    /// @return deal Deal data
+    function getDeal(uint256 dealId) external view returns (Types.Deal memory deal) {
+        return deals[dealId];
+    }
+    
+    /// @notice Get settlement details
+    /// @param dealId Deal identifier
+    /// @return settlement Settlement data
+    function getSettlement(uint256 dealId) external view returns (Types.Settlement memory settlement) {
+        return settlements[dealId];
+    }
+    
+    /// @notice Check if address is whitelisted for a deal
+    /// @param dealId Deal identifier
+    /// @param account Address to check
+    /// @return True if whitelisted
+    function isWhitelisted(uint256 dealId, address account) external view returns (bool) {
+        return whitelist[dealId][account];
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                             ADMIN FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
+    
+    /// @notice Update fee vault
+    /// @param newFeeVault New fee vault address
+    function setFeeVault(address newFeeVault) external onlyOwner {
+        if (newFeeVault == address(0)) revert Errors.ZeroAddress();
+        
+        address oldVault = feeVault;
+        feeVault = newFeeVault;
+        
+        emit FeeVaultUpdated(oldVault, newFeeVault);
+    }
+    
+    /// @notice Update fee basis points
+    /// @param newFeeBps New fee in basis points
+    function setFeeBps(uint256 newFeeBps) external onlyOwner {
+        if (newFeeBps > 1000) revert Errors.InvalidFeeBps(); // Max 10%
+        
+        uint256 oldBps = feeBps;
+        feeBps = newFeeBps;
+        
+        emit FeeBpsUpdated(oldBps, newFeeBps);
+    }
+    
+    /// @notice Pause/unpause contract
+    /// @param _paused Pause state
+    function setPaused(bool _paused) external onlyOwner {
+        paused = _paused;
+        emit ContractPaused(_paused);
+    }
+}

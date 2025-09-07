@@ -1,0 +1,453 @@
+{
+	"info": {
+		"_postman_id": "12345678-1234-1234-1234-123456789012",
+		"name": "Agora Cross-Chain OTC Platform",
+		"description": "Yellow ERC-7824 ile Zincirlerarası OTC Takas Platformu API Collection\n\nBu collection, Polygon WETH ve Ethereum DAI arasında cross-chain OTC trading yapabilmenizi sağlar.\n\n## Kullanım Akışı\n\n1. **Health Check**: Sistem durumunu kontrol edin\n2. **Create Deal**: Yeni bir deal oluşturun (örn: 1 WETH -> 4000 DAI)\n3. **List Deals**: Mevcut dealları listeleyin\n4. **Fill Deal**: Bir deal'i doldurun\n5. **Request Settlement**: Settlement sürecini başlatın\n\n## Environment Variables\n\n- `baseUrl`: API base URL (default: http://localhost:8080/api/v1)\n- `userAddress`: Ethereum adresiniz (0x...)\n- `dealId`: Oluşturulan deal ID'si\n\n## Örnek Adresler\n\n- WETH (Polygon): 0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619\n- DAI (Ethereum): 0x6B175474E89094C44Da98b954EedeAC495271d0F\n- Maker Address: 0x1234...5678\n- Taker Address: 0x9876...4321",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"item": [
+		{
+			"name": "System",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/health",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"health"
+							]
+						},
+						"description": "Sistem sağlığını ve bağlı servislerin durumunu kontrol eder"
+					},
+					"response": []
+				},
+				{
+					"name": "API Documentation",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/api/docs",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"api",
+								"docs"
+							]
+						},
+						"description": "API endpoint'lerinin listesini ve açıklamalarını getirir"
+					},
+					"response": []
+				}
+			],
+			"description": "Sistem durumu ve dokümantasyon endpoint'leri"
+		},
+		{
+			"name": "Deals",
+			"item": [
+				{
+					"name": "Create Deal - Public WETH/DAI",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"// Save deal ID for other requests",
+									"if (pm.response.code === 201) {",
+									"    const response = pm.response.json();",
+									"    if (response.success && response.data.id) {",
+									"        pm.environment.set(\"dealId\", response.data.id);",
+									"        console.log(\"Deal created with ID:\", response.data.id);",
+									"    }",
+									"}",
+									"",
+									"// Test response structure",
+									"pm.test(\"Status code is 201\", function () {",
+									"    pm.response.to.have.status(201);",
+									"});",
+									"",
+									"pm.test(\"Response has success field\", function () {",
+									"    pm.expect(pm.response.json()).to.have.property('success', true);",
+									"});",
+									"",
+									"pm.test(\"Response has deal data\", function () {",
+									"    const jsonData = pm.response.json();",
+									"    pm.expect(jsonData.data).to.have.property('id');",
+									"    pm.expect(jsonData.data).to.have.property('status', 'PENDING');",
+									"});"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "X-User-Address",
+								"value": "{{userAddress}}",
+								"description": "Maker address"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"base_token\": \"0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619\",\n  \"base_amount\": \"1000000000000000000\",\n  \"quote_token\": \"0x6B175474E89094C44Da98b954EedeAC495271d0F\",\n  \"quote_amount\": \"4000000000000000000000\",\n  \"maker_chain_id\": 137,\n  \"taker_chain_id\": 1,\n  \"visibility\": \"PUBLIC\",\n  \"whitelist\": [],\n  \"expiry_hours\": 24\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": {
+							"raw": "{{baseUrl}}/deals",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"deals"
+							]
+						},
+						"description": "1 WETH (Polygon) -> 4000 DAI (Ethereum) public deal oluşturur\n\nBu örnekte:\n- Base token: WETH (Polygon)\n- Base amount: 1 WETH (1e18 wei)\n- Quote token: DAI (Ethereum)\n- Quote amount: 4000 DAI (4000e18 wei)\n- 24 saat geçerli\n- Public deal (herkese açık)"
+					},
+					"response": []
+				},
+				{
+					"name": "Create Deal - Private with Whitelist",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "X-User-Address",
+								"value": "{{userAddress}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"base_token\": \"0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619\",\n  \"base_amount\": \"500000000000000000\",\n  \"quote_token\": \"0x6B175474E89094C44Da98b954EedeAC495271d0F\",\n  \"quote_amount\": \"2000000000000000000000\",\n  \"maker_chain_id\": 137,\n  \"taker_chain_id\": 1,\n  \"visibility\": \"PRIVATE\",\n  \"whitelist\": [\"0x742d35Cc6634C0532925a3b8D50e5cEE55A97b2F\", \"0x8ba1f109551bD432803012645Hac136c\"],\n  \"expiry_hours\": 12\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": {
+							"raw": "{{baseUrl}}/deals",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"deals"
+							]
+						},
+						"description": "0.5 WETH -> 2000 DAI private deal oluşturur\n\nSadece whitelist'teki adresler bu deal'i görebilir ve doldurabilir."
+					},
+					"response": []
+				},
+				{
+					"name": "List All Public Deals",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/deals?visibility=PUBLIC&status=PENDING&not_expired=true&page=1&limit=20",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"deals"
+							],
+							"query": [
+								{
+									"key": "visibility",
+									"value": "PUBLIC"
+								},
+								{
+									"key": "status",
+									"value": "PENDING"
+								},
+								{
+									"key": "not_expired",
+									"value": "true"
+								},
+								{
+									"key": "page",
+									"value": "1"
+								},
+								{
+									"key": "limit",
+									"value": "20"
+								}
+							]
+						},
+						"description": "Aktif public dealları listeler"
+					},
+					"response": []
+				},
+				{
+					"name": "List My Deals",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "X-User-Address",
+								"value": "{{userAddress}}"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/deals?maker={{userAddress}}",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"deals"
+							],
+							"query": [
+								{
+									"key": "maker",
+									"value": "{{userAddress}}"
+								}
+							]
+						},
+						"description": "Sadece kendi oluşturduğunuz dealları listeler"
+					},
+					"response": []
+				},
+				{
+					"name": "Get Deal Details",
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "X-User-Address",
+								"value": "{{userAddress}}"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/deals/{{dealId}}",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"deals",
+								"{{dealId}}"
+							]
+						},
+						"description": "Belirli bir deal'in detaylarını getirir"
+					},
+					"response": []
+				},
+				{
+					"name": "Fill Deal",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"pm.test(\"Deal filled successfully\", function () {",
+									"    pm.response.to.have.status(200);",
+									"    const response = pm.response.json();",
+									"    pm.expect(response.success).to.be.true;",
+									"});"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "X-User-Address",
+								"value": "0x742d35Cc6634C0532925a3b8D50e5cEE55A97b2F",
+								"description": "Taker address"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"taker_address\": \"0x742d35Cc6634C0532925a3b8D50e5cEE55A97b2F\",\n  \"quote_proof\": \"0x1234567890abcdef...\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": {
+							"raw": "{{baseUrl}}/deals/{{dealId}}/fill",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"deals",
+								"{{dealId}}",
+								"fill"
+							]
+						},
+						"description": "Pending durumundaki bir deal'i doldurur\n\nBu işlem:\n1. Deal'in durumunu FILLED olarak günceller\n2. Taker'ı kaydeder\n3. Settlement sürecini başlatır\n4. Yellow state channel açar"
+					},
+					"response": []
+				},
+				{
+					"name": "Cancel Deal",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "X-User-Address",
+								"value": "{{userAddress}}",
+								"description": "Must be maker address"
+							}
+						],
+						"url": {
+							"raw": "{{baseUrl}}/deals/{{dealId}}/cancel",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"deals",
+								"{{dealId}}",
+								"cancel"
+							]
+						},
+						"description": "Sadece maker, pending durumundaki kendi deal'ini iptal edebilir"
+					},
+					"response": []
+				}
+			],
+			"description": "OTC deal işlemleri - oluşturma, listeleme, doldurma ve iptal"
+		},
+		{
+			"name": "Settlements",
+			"item": [
+				{
+					"name": "Request Settlement",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							},
+							{
+								"key": "X-User-Address",
+								"value": "{{userAddress}}"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"deal_id\": \"{{dealId}}\",\n  \"proof\": \"0xabcdef1234567890...\",\n  \"signatures\": [\n    \"0x1234567890abcdef...\",\n    \"0xfedcba0987654321...\"\n  ]\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": {
+							"raw": "{{baseUrl}}/settlements",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"settlements"
+							]
+						},
+						"description": "Doldurulmuş bir deal için settlement sürecini başlatır\n\nBu işlem:\n1. Settlement kaydı oluşturur\n2. Yellow state channel'da final state oluşturur\n3. Cross-chain settlement işlemini tetikler"
+					},
+					"response": []
+				},
+				{
+					"name": "Get Settlement Status",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/settlements/deal/{{dealId}}",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"settlements",
+								"deal",
+								"{{dealId}}"
+							]
+						},
+						"description": "Belirli bir deal'in settlement durumunu ve detaylarını getirir"
+					},
+					"response": []
+				}
+			],
+			"description": "Settlement işlemleri - cross-chain takas süreci"
+		}
+	],
+	"event": [
+		{
+			"listen": "prerequest",
+			"script": {
+				"type": "text/javascript",
+				"exec": [
+					"// Set default values if not set",
+					"if (!pm.environment.get(\"baseUrl\")) {",
+					"    pm.environment.set(\"baseUrl\", \"http://localhost:8080/api/v1\");",
+					"}",
+					"",
+					"if (!pm.environment.get(\"userAddress\")) {",
+					"    pm.environment.set(\"userAddress\", \"0x1234567890123456789012345678901234567890\");",
+					"    console.log(\"Warning: Using default user address. Please set your actual address.\");",
+					"}"
+				]
+			}
+		},
+		{
+			"listen": "test",
+			"script": {
+				"type": "text/javascript",
+				"exec": [
+					"// Global response time test",
+					"pm.test(\"Response time is less than 5000ms\", function () {",
+					"    pm.expect(pm.response.responseTime).to.be.below(5000);",
+					"});",
+					"",
+					"// Global response format test",
+					"pm.test(\"Response is JSON\", function () {",
+					"    pm.response.to.be.json;",
+					"});"
+				]
+			}
+		}
+	],
+	"variable": [
+		{
+			"key": "baseUrl",
+			"value": "http://localhost:8080/api/v1",
+			"type": "string"
+		},
+		{
+			"key": "userAddress",
+			"value": "0x1234567890123456789012345678901234567890",
+			"type": "string"
+		},
+		{
+			"key": "dealId",
+			"value": "",
+			"type": "string"
+		}
+	]
+}

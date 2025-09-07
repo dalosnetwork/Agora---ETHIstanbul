@@ -1,0 +1,266 @@
+package services
+
+import (
+	"context"
+	"fmt"
+	"math/big"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
+
+	"agora-otc/internal/blockchain"
+	"agora-otc/internal/contracts"
+	"agora-otc/internal/models"
+)
+
+// RealDealService implements real blockchain interactions
+type RealDealService struct {
+	sepoliaClient  *blockchain.BlockchainClient
+	polygonClient  *blockchain.BlockchainClient
+	yellowOTC      *contracts.YellowOTC
+	erc20Contracts map[common.Address]*contracts.ERC20
+}
+
+func NewRealDealService(
+	sepoliaClient *blockchain.BlockchainClient,
+	polygonClient *blockchain.BlockchainClient,
+	yellowOTCAddress common.Address,
+) (*RealDealService, error) {
+	// Initialize YellowOTC contract
+	yellowOTC, err := contracts.NewYellowOTC(yellowOTCAddress, sepoliaClient.GetClient())
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize YellowOTC contract: %w", err)
+	}
+
+	return &RealDealService{
+		sepoliaClient:  sepoliaClient,
+		polygonClient:  polygonClient,
+		yellowOTC:      yellowOTC,
+		erc20Contracts: make(map[common.Address]*contracts.ERC20),
+	}, nil
+}
+
+func (s *RealDealService) CreateDeal(ctx context.Context, req *models.CreateDealRequest) (*models.Deal, error) {
+	log.Info().
+		Str("base_token", req.BaseToken).
+		Str("quote_token", req.QuoteToken).
+		Uint64("base_amount", req.BaseAmount).
+		Uint64("quote_amount", req.QuoteAmount).
+		Msg("Creating real onchain deal")
+
+	// Convert addresses
+	baseToken := common.HexToAddress(req.BaseToken)
+	quoteToken := common.HexToAddress(req.QuoteToken)
+
+	// Get transaction options
+	opts, err := s.sepoliaClient.GetTransactOpts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get transaction options: %w", err)
+	}
+
+	// Calculate expiry (24 hours from now)
+	expiry := big.NewInt(time.Now().Add(24 * time.Hour).Unix())
+
+	// Create deal on blockchain
+	tx, err := s.yellowOTC.CreateDeal(
+		opts,
+		baseToken,
+		big.NewInt(int64(req.BaseAmount)),
+		quoteToken,
+		big.NewInt(int64(req.QuoteAmount)),
+		big.NewInt(int64(req.MakerChainId)),
+		big.NewInt(int64(req.TakerChainId)),
+		expiry,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create deal on blockchain: %w", err)
+	}
+
+	log.Info().
+		Str("tx_hash", tx.Hash().Hex()).
+		Msg("Deal creation transaction sent")
+
+	// Get next deal ID to return
+	callOpts := s.sepoliaClient.GetCallOpts(ctx)
+	dealId, err := s.yellowOTC.NextDealId(callOpts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get deal ID: %w", err)
+	}
+
+	// Create deal model
+	deal := &models.Deal{
+		ID:           uuid.New(),
+		DealID:       uint64(dealId.Int64() - 1), // Current deal ID
+		Maker:        s.sepoliaClient.GetAddress().Hex(),
+		BaseToken:    req.BaseToken,
+		BaseAmount:   req.BaseAmount,
+		QuoteToken:   req.QuoteToken,
+		QuoteAmount:  req.QuoteAmount,
+		MakerChainId: req.MakerChainId,
+		TakerChainId: req.TakerChainId,
+		Visibility:   req.Visibility,
+		Status:       "pending",
+		CreatedAt:    time.Now(),
+		TxHash:       tx.Hash().Hex(),
+	}
+
+	return deal, nil
+}
+
+func (s *RealDealService) FillDeal(ctx context.Context, dealID uint64) (*models.Deal, error) {
+	log.Info().Uint64("deal_id", dealID).Msg("Filling real onchain deal")
+
+	// Get transaction options
+	opts, err := s.sepoliaClient.GetTransactOpts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get transaction options: %w", err)
+	}
+
+	// Fill deal on blockchain
+	tx, err := s.yellowOTC.FillDeal(opts, big.NewInt(int64(dealID)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to fill deal on blockchain: %w", err)
+	}
+
+	log.Info().
+		Str("tx_hash", tx.Hash().Hex()).
+		Uint64("deal_id", dealID).
+		Msg("Deal fill transaction sent")
+
+	// Get deal from blockchain
+	callOpts := s.sepoliaClient.GetCallOpts(ctx)
+	contractDeal, err := s.yellowOTC.GetDeal(callOpts, big.NewInt(int64(dealID)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get deal from blockchain: %w", err)
+	}
+
+	// Convert to model
+	deal := &models.Deal{
+		ID:           uuid.New(),
+		DealID:       dealID,
+		Maker:        contractDeal.Maker.Hex(),
+		Taker:        contractDeal.Taker.Hex(),
+		BaseToken:    contractDeal.BaseToken.Hex(),
+		BaseAmount:   uint64(contractDeal.BaseAmount.Int64()),
+		QuoteToken:   contractDeal.QuoteToken.Hex(),
+		QuoteAmount:  uint64(contractDeal.QuoteAmount.Int64()),
+		MakerChainId: uint64(contractDeal.MakerChainId.Int64()),
+		TakerChainId: uint64(contractDeal.TakerChainId.Int64()),
+		Status:       "filled",
+		UpdatedAt:    time.Now(),
+		TxHash:       tx.Hash().Hex(),
+	}
+
+	return deal, nil
+}
+
+func (s *RealDealService) GetDeal(ctx context.Context, dealID uint64) (*models.Deal, error) {
+	log.Info().Uint64("deal_id", dealID).Msg("Getting deal from blockchain")
+
+	callOpts := s.sepoliaClient.GetCallOpts(ctx)
+	contractDeal, err := s.yellowOTC.GetDeal(callOpts, big.NewInt(int64(dealID)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get deal from blockchain: %w", err)
+	}
+
+	// Convert to model
+	deal := &models.Deal{
+		ID:           uuid.New(),
+		DealID:       dealID,
+		Maker:        contractDeal.Maker.Hex(),
+		Taker:        contractDeal.Taker.Hex(),
+		BaseToken:    contractDeal.BaseToken.Hex(),
+		BaseAmount:   uint64(contractDeal.BaseAmount.Int64()),
+		QuoteToken:   contractDeal.QuoteToken.Hex(),
+		QuoteAmount:  uint64(contractDeal.QuoteAmount.Int64()),
+		MakerChainId: uint64(contractDeal.MakerChainId.Int64()),
+		TakerChainId: uint64(contractDeal.TakerChainId.Int64()),
+		Status:       s.getStatusFromContract(contractDeal),
+		CreatedAt:    time.Now(), // TODO: Get from blockchain event
+	}
+
+	return deal, nil
+}
+
+func (s *RealDealService) ListDeals(ctx context.Context, limit, offset int) ([]*models.Deal, error) {
+	log.Info().Int("limit", limit).Int("offset", offset).Msg("Listing deals from blockchain")
+
+	var deals []*models.Deal
+
+	// Get next deal ID to know range
+	callOpts := s.sepoliaClient.GetCallOpts(ctx)
+	nextDealId, err := s.yellowOTC.NextDealId(callOpts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get next deal ID: %w", err)
+	}
+
+	// Get deals in range
+	start := offset
+	end := offset + limit
+	if end > int(nextDealId.Int64()) {
+		end = int(nextDealId.Int64())
+	}
+
+	for i := start; i < end; i++ {
+		deal, err := s.GetDeal(ctx, uint64(i))
+		if err != nil {
+			log.Warn().Err(err).Int("deal_id", i).Msg("Failed to get deal")
+			continue
+		}
+		deals = append(deals, deal)
+	}
+
+	return deals, nil
+}
+
+func (s *RealDealService) CancelDeal(ctx context.Context, dealID uint64) error {
+	log.Info().Uint64("deal_id", dealID).Msg("Cancelling real onchain deal")
+
+	// Get transaction options
+	opts, err := s.sepoliaClient.GetTransactOpts(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get transaction options: %w", err)
+	}
+
+	// Cancel deal on blockchain
+	tx, err := s.yellowOTC.CancelDeal(opts, big.NewInt(int64(dealID)))
+	if err != nil {
+		return fmt.Errorf("failed to cancel deal on blockchain: %w", err)
+	}
+
+	log.Info().
+		Str("tx_hash", tx.Hash().Hex()).
+		Uint64("deal_id", dealID).
+		Msg("Deal cancellation transaction sent")
+
+	return nil
+}
+
+func (s *RealDealService) getStatusFromContract(deal contracts.Deal) string {
+	if deal.Settled {
+		return "settled"
+	}
+	if deal.Taker != (common.Address{}) {
+		return "filled"
+	}
+	if deal.IsActive {
+		return "pending"
+	}
+	return "cancelled"
+}
+
+func (s *RealDealService) getERC20Contract(address common.Address, client *blockchain.BlockchainClient) (*contracts.ERC20, error) {
+	if contract, exists := s.erc20Contracts[address]; exists {
+		return contract, nil
+	}
+
+	contract, err := contracts.NewERC20(address, client.GetClient())
+	if err != nil {
+		return nil, err
+	}
+
+	s.erc20Contracts[address] = contract
+	return contract, nil
+}

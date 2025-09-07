@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🌉 Cross-Chain OTC</title>
+    <script src="https://cdn.ethers.io/lib/ethers-5.7.2.umd.min.js"></script>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+        }
+        .container {
+            background: white;
+            border-radius: 15px;
+            padding: 30px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+        }
+        h1 {
+            text-align: center;
+            color: #333;
+            margin-bottom: 30px;
+        }
+        .section {
+            margin: 30px 0;
+            padding: 20px;
+            border: 2px solid #e0e0e0;
+            border-radius: 10px;
+            background: #f9f9f9;
+        }
+        .section h2 {
+            color: #555;
+            margin-top: 0;
+        }
+        button {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 16px;
+            margin: 5px;
+            transition: transform 0.2s;
+        }
+        button:hover {
+            transform: translateY(-2px);
+        }
+        button:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+            transform: none;
+        }
+        input, select {
+            padding: 10px;
+            border: 2px solid #ddd;
+            border-radius: 5px;
+            margin: 5px;
+            font-size: 16px;
+        }
+        .info {
+            background: #e3f2fd;
+            padding: 15px;
+            border-radius: 8px;
+            margin: 10px 0;
+        }
+        .success {
+            background: #e8f5e8;
+            color: #2e7d32;
+            padding: 15px;
+            border-radius: 8px;
+            margin: 10px 0;
+        }
+        .error {
+            background: #ffebee;
+            color: #c62828;
+            padding: 15px;
+            border-radius: 8px;
+            margin: 10px 0;
+        }
+        .deal-card {
+            border: 2px solid #e0e0e0;
+            padding: 15px;
+            margin: 10px 0;
+            border-radius: 8px;
+            background: white;
+        }
+        .chain-badge {
+            display: inline-block;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        .sepolia {
+            background: #ffa726;
+            color: white;
+        }
+        .amoy {
+            background: #8e24aa;
+            color: white;
+        }
+        #status {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            padding: 10px;
+            border-radius: 5px;
+            background: #333;
+            color: white;
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🌉 Cross-Chain OTC Trading</h1>
+        <div id="status"></div>
+
+        <!-- Wallet Connection -->
+        <div class="section">
+            <h2>💼 Wallet Connection</h2>
+            <button onclick="connectWallet()">Connect MetaMask</button>
+            <div id="walletInfo" class="info" style="display: none;">
+                <div>Address: <span id="walletAddress"></span></div>
+                <div>Chain: <span id="currentChain"></span></div>
+            </div>
+        </div>
+
+        <!-- Create Deal (Sepolia) -->
+        <div class="section">
+            <h2>📍 Create Deal (Sepolia → Amoy)</h2>
+            <div>
+                <input type="number" id="wethAmount" placeholder="WETH Amount (e.g., 1)" step="0.001">
+                <input type="number" id="daiAmount" placeholder="DAI Amount (e.g., 2000)" step="0.01">
+                <br>
+                <button onclick="switchToSepolia()">Switch to Sepolia</button>
+                <button onclick="createDeal()">Create Deal</button>
+            </div>
+            <div id="createResult"></div>
+        </div>
+
+        <!-- View Deals -->
+        <div class="section">
+            <h2>📋 Active Deals</h2>
+            <button onclick="loadDeals()">Refresh Deals</button>
+            <div id="dealsList"></div>
+        </div>
+
+        <!-- Fill Deal (Amoy) -->
+        <div class="section">
+            <h2>🔄 Fill Deal (Amoy)</h2>
+            <div>
+                <input type="text" id="fillDealId" placeholder="Deal ID">
+                <br>
+                <button onclick="switchToAmoy()">Switch to Amoy</button>
+                <button onclick="fillDeal()">Fill Deal</button>
+            </div>
+            <div id="fillResult"></div>
+        </div>
+    </div>
+
+    <script>
+        // Contract addresses
+        const CONTRACTS = {
+            SEPOLIA: {
+                WETH: "0x4e36a19BAD3E0eBbcAA5e3b7fDf5fCeAAbb96Fc5",
+                YELLOW_OTC: "0xF9620d37dCd8e7c64cDaBD8daEc21C2E72663bd4"
+            },
+            AMOY: {
+                DAI: "0xB035b9D1baC48DB3aD6945878896543aa477E112", 
+                YELLOW_OTC: "0x74e9ccD25eF5b81f3237696d87820ebfAbce7A11"
+            }
+        };
+
+        const CHAINS = {
+            SEPOLIA: { id: 11155111, hex: "0xaa36a7", name: "Sepolia" },
+            AMOY: { id: 80002, hex: "0x13882", name: "Amoy" }
+        };
+
+        const API_BASE = "http://localhost:8080/api/v1";
+
+        let provider, signer, walletAddress;
+
+        // ERC20 ABI
+        const ERC20_ABI = [
+            "function approve(address spender, uint256 amount) external returns (bool)",
+            "function balanceOf(address account) external view returns (uint256)",
+            "function allowance(address owner, address spender) external view returns (uint256)"
+        ];
+
+        function showStatus(message, isError = false) {
+            const status = document.getElementById('status');
+            status.textContent = message;
+            status.style.display = 'block';
+            status.style.background = isError ? '#f44336' : '#4caf50';
+            setTimeout(() => status.style.display = 'none', 3000);
+        }
+
+        async function connectWallet() {
+            try {
+                if (!window.ethereum) {
+                    alert("MetaMask not found!");
+                    return;
+                }
+
+                provider = new ethers.providers.Web3Provider(window.ethereum);
+                await provider.send("eth_requestAccounts", []);
+                signer = provider.getSigner();
+                walletAddress = await signer.getAddress();
+                
+                const network = await provider.getNetwork();
+                
+                document.getElementById('walletAddress').textContent = walletAddress;
+                document.getElementById('currentChain').textContent = `${network.name} (${network.chainId})`;
+                document.getElementById('walletInfo').style.display = 'block';
+                
+                showStatus("Wallet connected!");
+            } catch (error) {
+                showStatus("Failed to connect wallet: " + error.message, true);
+            }
+        }
+
+        async function switchToSepolia() {
+            try {
+                await provider.send("wallet_switchEthereumChain", [{ chainId: CHAINS.SEPOLIA.hex }]);
+                showStatus("Switched to Sepolia!");
+            } catch (error) {
+                showStatus("Failed to switch to Sepolia: " + error.message, true);
+            }
+        }
+
+        async function switchToAmoy() {
+            try {
+                await provider.send("wallet_switchEthereumChain", [{ chainId: CHAINS.AMOY.hex }]);
+                showStatus("Switched to Amoy!");
+            } catch (error) {
+                if (error.code === 4902) {
+                    // Chain not added, add it
+                    await provider.send("wallet_addEthereumChain", [{
+                        chainId: CHAINS.AMOY.hex,
+                        chainName: "Polygon Amoy Testnet",
+                        nativeCurrency: { name: "POL", symbol: "POL", decimals: 18 },
+                        rpcUrls: ["https://polygon-amoy.drpc.org"],
+                        blockExplorerUrls: ["https://amoy.polygonscan.com/"]
+                    }]);
+                    showStatus("Added and switched to Amoy!");
+                } else {
+                    showStatus("Failed to switch to Amoy: " + error.message, true);
+                }
+            }
+        }
+
+        async function createDeal() {
+            try {
+                const wethAmount = document.getElementById('wethAmount').value;
+                const daiAmount = document.getElementById('daiAmount').value;
+                
+                if (!wethAmount || !daiAmount) {
+                    alert("Please enter both amounts!");
+                    return;
+                }
+
+                showStatus("Creating deal...");
+
+                // Step 1: Approve WETH spending
+                const wethContract = new ethers.Contract(CONTRACTS.SEPOLIA.WETH, ERC20_ABI, signer);
+                const wethWei = ethers.utils.parseEther(wethAmount);
+                
+                const approveTx = await wethContract.approve(CONTRACTS.SEPOLIA.YELLOW_OTC, wethWei);
+                await approveTx.wait();
+                showStatus("WETH approved!");
+
+                // Step 2: Create deal via API
+                const response = await fetch(`${API_BASE}/deals`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-User-Address': walletAddress
+                    },
+                    body: JSON.stringify({
+                        base_token: CONTRACTS.SEPOLIA.WETH,
+                        base_amount: wethWei.toString(),
+                        quote_token: CONTRACTS.AMOY.DAI,
+                        quote_amount: ethers.utils.parseEther(daiAmount).toString(),
+                        maker_chain_id: CHAINS.SEPOLIA.id,
+                        taker_chain_id: CHAINS.AMOY.id,
+                        visibility: "PUBLIC",
+                        expiry_hours: 24
+                    })
+                });
+
+                const result = await response.json();
+                
+                if (result.success) {
+                    document.getElementById('createResult').innerHTML = 
+                        `<div class="success">✅ Deal created!<br>Deal ID: ${result.data.id}</div>`;
+                    showStatus("Deal created successfully!");
+                    loadDeals(); // Refresh deals list
+                } else {
+                    document.getElementById('createResult').innerHTML = 
+                        `<div class="error">❌ Failed: ${JSON.stringify(result.error)}</div>`;
+                }
+            } catch (error) {
+                document.getElementById('createResult').innerHTML = 
+                    `<div class="error">❌ Error: ${error.message}</div>`;
+                showStatus("Failed to create deal: " + error.message, true);
+            }
+        }
+
+        async function loadDeals() {
+            try {
+                const response = await fetch(`${API_BASE}/deals`);
+                const deals = await response.json();
+                
+                const dealsList = document.getElementById('dealsList');
+                
+                if (deals.length === 0) {
+                    dealsList.innerHTML = '<div class="info">No active deals</div>';
+                    return;
+                }
+
+                dealsList.innerHTML = deals.map(deal => `
+                    <div class="deal-card">
+                        <div><strong>Deal ID:</strong> ${deal.id}</div>
+                        <div><strong>Offer:</strong> ${ethers.utils.formatEther(deal.base_amount)} WETH → ${ethers.utils.formatEther(deal.quote_amount)} DAI</div>
+                        <div>
+                            <span class="chain-badge sepolia">Sepolia</span> → 
+                            <span class="chain-badge amoy">Amoy</span>
+                        </div>
+                        <div><strong>Status:</strong> ${deal.status}</div>
+                        <div><strong>Maker:</strong> ${deal.maker}</div>
+                        <button onclick="document.getElementById('fillDealId').value='${deal.id}'">Select for Fill</button>
+                    </div>
+                `).join('');
+            } catch (error) {
+                document.getElementById('dealsList').innerHTML = 
+                    `<div class="error">❌ Failed to load deals: ${error.message}</div>`;
+            }
+        }
+
+        async function fillDeal() {
+            try {
+                const dealId = document.getElementById('fillDealId').value;
+                if (!dealId) {
+                    alert("Please enter a Deal ID!");
+                    return;
+                }
+
+                showStatus("Filling deal...");
+
+                // Get deal details first
+                const dealResponse = await fetch(`${API_BASE}/deals/${dealId}`);
+                const dealData = await dealResponse.json();
+                
+                if (!dealData.success) {
+                    throw new Error("Deal not found");
+                }
+                
+                const deal = dealData.data;
+
+                // Step 1: Approve DAI spending
+                const daiContract = new ethers.Contract(CONTRACTS.AMOY.DAI, ERC20_ABI, signer);
+                const approveTx = await daiContract.approve(CONTRACTS.AMOY.YELLOW_OTC, deal.quote_amount);
+                await approveTx.wait();
+                showStatus("DAI approved!");
+
+                // Step 2: Fill deal via API
+                const response = await fetch(`${API_BASE}/deals/${dealId}/fill`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-User-Address': walletAddress
+                    },
+                    body: JSON.stringify({
+                        taker_address: walletAddress
+                    })
+                });
+
+                const result = await response.json();
+                
+                if (result.success) {
+                    document.getElementById('fillResult').innerHTML = 
+                        `<div class="success">🎉 Deal filled successfully!<br>Cross-chain trade completed!</div>`;
+                    showStatus("Deal filled successfully!");
+                    loadDeals(); // Refresh deals list
+                } else {
+                    document.getElementById('fillResult').innerHTML = 
+                        `<div class="error">❌ Failed: ${JSON.stringify(result.error)}</div>`;
+                }
+            } catch (error) {
+                document.getElementById('fillResult').innerHTML = 
+                    `<div class="error">❌ Error: ${error.message}</div>`;
+                showStatus("Failed to fill deal: " + error.message, true);
+            }
+        }
+
+        // Load deals on page load
+        window.addEventListener('load', () => {
+            loadDeals();
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,715 @@
+openapi: 3.0.3
+info:
+  title: Agora Cross-Chain OTC Platform API
+  description: |
+    Yellow ERC-7824 ile Zincirlerarası OTC Takas Platformu API
+    
+    Bu API, Yellow Network altyapısı ve ERC-7824 state channel standardı kullanarak
+    cross-chain OTC trading işlemlerini gerçekleştirmek için tasarlanmıştır.
+    
+    ## Özellikler
+    
+    - Cross-chain OTC trading (Polygon WETH ↔ Ethereum DAI)
+    - ERC-7824 state channels ile off-chain settlement
+    - Public ve private deal desteği
+    - Whitelist kontrolü
+    - %0.1 komisyon (quote token üzerinden)
+    - Atomik settlement garantisi
+    
+    ## Kullanım Akışı
+    
+    1. **Deal Oluşturma**: Maker bir deal oluşturur ve tokenlarını escrow'a kilitler
+    2. **Deal Doldurma**: Taker deal'i doldurur ve kendi tokenlarını kilitler  
+    3. **Settlement**: Yellow state channel üzerinden atomik takas gerçekleşir
+    4. **Finalization**: Her iki taraf da tokenlarını karşı zincirde alır
+    
+  version: 1.0.0
+  contact:
+    name: Agora OTC Team
+    email: team@agora-otc.com
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Development server
+  - url: https://api.agora-otc.com/v1
+    description: Production server
+
+security:
+  - UserAddress: []
+
+paths:
+  /health:
+    get:
+      summary: Sistem durumu kontrolü
+      description: API ve bağlı servislerin sağlık durumunu kontrol eder
+      tags:
+        - System
+      security: []
+      responses:
+        '200':
+          description: Sistem sağlıklı
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /deals:
+    get:
+      summary: Deal listesi
+      description: Filtreleme ve sayfalama ile deal listesini getir
+      tags:
+        - Deals
+      parameters:
+        - name: visibility
+          in: query
+          description: Deal görünürlüğü
+          schema:
+            type: string
+            enum: [PUBLIC, PRIVATE]
+        - name: status
+          in: query
+          description: Deal durumu
+          schema:
+            type: string
+            enum: [PENDING, FILLED, SETTLED, CANCELED, EXPIRED]
+        - name: maker
+          in: query
+          description: Maker adresi
+          schema:
+            type: string
+            pattern: ^0x[a-fA-F0-9]{40}$
+        - name: base_token
+          in: query
+          description: Base token adresi
+          schema:
+            type: string
+            pattern: ^0x[a-fA-F0-9]{40}$
+        - name: quote_token
+          in: query
+          description: Quote token adresi
+          schema:
+            type: string
+            pattern: ^0x[a-fA-F0-9]{40}$
+        - name: not_expired
+          in: query
+          description: Sadece aktif dealları göster
+          schema:
+            type: boolean
+            default: true
+        - name: page
+          in: query
+          description: Sayfa numarası
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          description: Sayfa başına kayıt sayısı
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Deal listesi başarıyla alındı
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DealsListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    post:
+      summary: Yeni deal oluştur
+      description: Yeni bir OTC deal oluşturur ve maker tokenlarını escrow'a kilitler
+      tags:
+        - Deals
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDealRequest'
+      responses:
+        '201':
+          description: Deal başarıyla oluşturuldu
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DealResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /deals/{id}:
+    get:
+      summary: Deal detayı
+      description: Belirli bir deal'in detaylarını getir
+      tags:
+        - Deals
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Deal ID'si
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Deal detayları
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DealResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /deals/{id}/fill:
+    post:
+      summary: Deal'i doldur
+      description: Pending durumundaki bir deal'i doldurur ve settlement başlatır
+      tags:
+        - Deals
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Deal ID'si
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FillDealRequest'
+      responses:
+        '200':
+          description: Deal başarıyla dolduruldu
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /deals/{id}/cancel:
+    post:
+      summary: Deal'i iptal et
+      description: Sadece maker, pending durumundaki deal'ini iptal edebilir
+      tags:
+        - Deals
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Deal ID'si
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Deal başarıyla iptal edildi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /settlements:
+    post:
+      summary: Settlement talep et
+      description: Doldurulmuş bir deal için settlement süreci başlatır
+      tags:
+        - Settlements
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettlementRequest'
+      responses:
+        '200':
+          description: Settlement başarıyla başlatıldı
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /settlements/deal/{deal_id}:
+    get:
+      summary: Settlement durumu
+      description: Belirli bir deal'in settlement durumunu getir
+      tags:
+        - Settlements
+      parameters:
+        - name: deal_id
+          in: path
+          required: true
+          description: Deal ID'si
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Settlement durumu
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementDetailsResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    UserAddress:
+      type: apiKey
+      in: header
+      name: X-User-Address
+      description: Ethereum adres (0x ile başlayan)
+
+  schemas:
+    Deal:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Deal ID'si
+        maker:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+          description: Maker adresi
+        base_token:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+          description: Satılan token adresi
+        base_amount:
+          type: string
+          description: Satılan token miktarı (wei cinsinden)
+        quote_token:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+          description: İstenen token adresi
+        quote_amount:
+          type: string
+          description: İstenen token miktarı (wei cinsinden)
+        maker_chain_id:
+          type: integer
+          description: Maker'ın bulunduğu chain ID
+        taker_chain_id:
+          type: integer
+          description: Taker'ın bulunacağı chain ID
+        visibility:
+          type: string
+          enum: [PUBLIC, PRIVATE]
+          description: Deal görünürlüğü
+        whitelist:
+          type: array
+          items:
+            type: string
+            pattern: ^0x[a-fA-F0-9]{40}$
+          description: Whitelist adresleri (sadece private deallar için)
+        expiry:
+          type: string
+          format: date-time
+          description: Deal son geçerlilik tarihi
+        status:
+          type: string
+          enum: [PENDING, FILLED, SETTLED, CANCELED, EXPIRED]
+          description: Deal durumu
+        taker:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+          nullable: true
+          description: Taker adresi (doldurulduysa)
+        created_at:
+          type: string
+          format: date-time
+          description: Oluşturulma tarihi
+        filled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Doldurulma tarihi
+        settled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Settlement tarihi
+
+    CreateDealRequest:
+      type: object
+      required:
+        - base_token
+        - base_amount
+        - quote_token
+        - quote_amount
+        - maker_chain_id
+        - taker_chain_id
+        - visibility
+        - expiry_hours
+      properties:
+        base_token:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+          description: Satılacak token adresi
+          example: "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619"
+        base_amount:
+          type: string
+          description: Satılacak token miktarı (wei)
+          example: "1000000000000000000"
+        quote_token:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+          description: İstenilen token adresi
+          example: "0x6B175474E89094C44Da98b954EedeAC495271d0F"
+        quote_amount:
+          type: string
+          description: İstenilen token miktarı (wei)
+          example: "4000000000000000000000"
+        maker_chain_id:
+          type: integer
+          description: Maker'ın chain ID'si
+          example: 137
+        taker_chain_id:
+          type: integer
+          description: Taker'ın chain ID'si
+          example: 1
+        visibility:
+          type: string
+          enum: [PUBLIC, PRIVATE]
+          description: Deal görünürlüğü
+          example: "PUBLIC"
+        whitelist:
+          type: array
+          items:
+            type: string
+            pattern: ^0x[a-fA-F0-9]{40}$
+          description: Whitelist adresleri (PRIVATE için zorunlu)
+          example: []
+        expiry_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+          description: Kaç saat sonra geçersiz olacak
+          example: 24
+
+    FillDealRequest:
+      type: object
+      required:
+        - taker_address
+      properties:
+        taker_address:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+          description: Taker adresi
+          example: "0x742d35Cc6634C0532925a3b8D50e5cEE55A97b2F"
+        quote_proof:
+          type: string
+          description: Quote token transfer kanıtı (opsiyonel)
+          example: "0x..."
+
+    SettlementRequest:
+      type: object
+      required:
+        - deal_id
+      properties:
+        deal_id:
+          type: string
+          format: uuid
+          description: Settlement yapılacak deal ID'si
+        proof:
+          type: string
+          description: Settlement kanıtı
+        signatures:
+          type: array
+          items:
+            type: string
+          description: Katılımcı imzaları
+
+    Settlement:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        deal_id:
+          type: string
+          format: uuid
+        channel_id:
+          type: string
+          nullable: true
+          description: Yellow channel ID'si
+        maker:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+        taker:
+          type: string
+          pattern: ^0x[a-fA-F0-9]{40}$
+        base_amount:
+          type: string
+          description: Transfer edilecek base token miktarı
+        quote_amount:
+          type: string
+          description: Transfer edilecek quote token miktarı (fee hariç)
+        fee_amount:
+          type: string
+          description: Kesilen fee miktarı
+        status:
+          type: string
+          description: Settlement durumu
+        created_at:
+          type: string
+          format: date-time
+        settled_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: "ok"
+        version:
+          type: string
+          example: "1.0.0"
+        environment:
+          type: string
+          example: "development"
+        timestamp:
+          type: string
+          format: date-time
+        services:
+          type: object
+          additionalProperties:
+            type: string
+          example:
+            database: "ok"
+            yellow: "ok"
+            ethereum: "ok"
+            polygon: "ok"
+
+    APIResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          nullable: true
+        error:
+          $ref: '#/components/schemas/APIError'
+          nullable: true
+        meta:
+          $ref: '#/components/schemas/Meta'
+          nullable: true
+
+    APIError:
+      type: object
+      properties:
+        code:
+          type: string
+          description: Hata kodu
+        message:
+          type: string
+          description: Kullanıcı dostu hata mesajı
+        details:
+          type: string
+          description: Teknik detaylar
+          nullable: true
+
+    Meta:
+      type: object
+      properties:
+        page:
+          type: integer
+        limit:
+          type: integer
+        total:
+          type: integer
+        total_pages:
+          type: integer
+
+    DealResponse:
+      allOf:
+        - $ref: '#/components/schemas/APIResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Deal'
+
+    DealsListResponse:
+      allOf:
+        - $ref: '#/components/schemas/APIResponse'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/Deal'
+
+    SettlementResponse:
+      allOf:
+        - $ref: '#/components/schemas/APIResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                settlement_id:
+                  type: string
+                  format: uuid
+                status:
+                  type: string
+                channel_id:
+                  type: string
+
+    SettlementDetailsResponse:
+      allOf:
+        - $ref: '#/components/schemas/APIResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Settlement'
+
+    SuccessResponse:
+      allOf:
+        - $ref: '#/components/schemas/APIResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                message:
+                  type: string
+                deal_id:
+                  type: string
+                  format: uuid
+
+  responses:
+    BadRequest:
+      description: Geçersiz istek
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIResponse'
+          example:
+            success: false
+            error:
+              code: "INVALID_REQUEST"
+              message: "Geçersiz istek formatı"
+              details: "base_amount alanı zorunludur"
+
+    Unauthorized:
+      description: Yetkilendirme gerekli
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIResponse'
+          example:
+            success: false
+            error:
+              code: "UNAUTHORIZED"
+              message: "Yetkilendirme gerekli"
+
+    Forbidden:
+      description: Erişim yasaklandı
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIResponse'
+          example:
+            success: false
+            error:
+              code: "FORBIDDEN"
+              message: "Bu işlem için yetkiniz bulunmuyor"
+
+    NotFound:
+      description: Kaynak bulunamadı
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIResponse'
+          example:
+            success: false
+            error:
+              code: "NOT_FOUND"
+              message: "Deal bulunamadı"
+
+    Conflict:
+      description: Çakışma
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIResponse'
+          example:
+            success: false
+            error:
+              code: "DEAL_ALREADY_FILLED"
+              message: "Deal zaten doldurulmuş"
+
+    InternalError:
+      description: Sunucu hatası
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIResponse'
+          example:
+            success: false
+            error:
+              code: "INTERNAL_ERROR"
+              message: "Sunucu hatası"
+
+tags:
+  - name: System
+    description: Sistem durumu ve sağlık kontrolleri
+  - name: Deals
+    description: OTC deal işlemleri
+  - name: Settlements
+    description: Settlement işlemleri
